@@ -277,6 +277,95 @@ describe('清除全部数据', () => {
   })
 })
 
+describe('备份引用关系', () => {
+  function clone(b: Awaited<ReturnType<typeof createBackup>>) {
+    return JSON.parse(JSON.stringify(b)) as Awaited<ReturnType<typeof createBackup>>
+  }
+
+  function wholeDocConv(docId: string) {
+    return {
+      id: 'whole',
+      docId,
+      anchorId: null,
+      kind: 'sidebar' as const,
+      status: 'done' as const,
+      messages: [
+        { role: 'user' as const, content: '整篇在说什么', createdAt: 1 },
+        { role: 'assistant' as const, content: '在讲红黑树', createdAt: 2 },
+      ],
+      provider: 'DeepSeek',
+      model: 'm',
+      createdAt: 1,
+    }
+  }
+
+  it('缺锚点的批注被拒绝，本机各表与恢复前一致', async () => {
+    const before = await dump(dst)
+    const b = clone(await createBackup(src))
+    b.tables.anchors = []
+    await expect(restoreBackup(dst, parseBackup(JSON.stringify(b)), 'replace')).rejects.toThrow(BackupError)
+    expect(await dump(dst)).toEqual(before)
+  })
+
+  it('划线缺锚点、锚点缺文档、对话指到别的文档，都拒绝且不改本机', async () => {
+    const before = await dump(dst)
+    const base = await createBackup(src)
+
+    const missingHl = clone(base)
+    missingHl.tables.highlights[0].anchorId = 'gone'
+    await expect(restoreBackup(dst, parseBackup(JSON.stringify(missingHl)), 'replace')).rejects.toThrow(/锚点/)
+
+    const missingDoc = clone(base)
+    missingDoc.tables.anchors[0].docId = 'missing-doc'
+    await expect(restoreBackup(dst, parseBackup(JSON.stringify(missingDoc)), 'replace')).rejects.toThrow(/文档/)
+
+    const wrongDoc = clone(base)
+    wrongDoc.tables.documents.push({ id: 'd2', title: '另一篇', source: '乙', hash: 'h2', importedAt: 1, lastReadAt: 1, readingPosition: null })
+    wrongDoc.tables.conversations[0].docId = 'd2'
+    await expect(restoreBackup(dst, parseBackup(JSON.stringify(wrongDoc)), 'replace')).rejects.toThrow(/同一篇/)
+
+    expect(await dump(dst)).toEqual(before)
+  })
+
+  it('整篇问答的空锚点、原文对不上的旧批注可以替换和合并；Key 保留；连续合并不重复', async () => {
+    await src.conversations.add(wholeDocConv('d1'))
+    await dst.settings.put({ key: 'ai.key.deepseek', value: 'local-key' })
+    const backup = parseBackup(JSON.stringify(await createBackup(src)))
+
+    await restoreBackup(dst, backup, 'replace')
+    expect(await dst.anchors.get('a1')).toBeDefined()
+    expect(await dst.notes.get('n1')).toBeDefined()
+    expect((await dst.conversations.get('whole'))!.anchorId).toBeNull()
+    expect((await dst.settings.get('ai.key.deepseek'))?.value).toBe('local-key')
+    // 阅读页只按锚点取批注：锚点还在，这条旧批注才看得见
+    const ids = (await dst.anchors.where('docId').equals('d1').toArray()).map((a) => a.id)
+    expect(ids).toContain('a1')
+    expect((await dst.notes.where('anchorId').anyOf(ids).toArray()).map((n) => n.id)).toEqual(['n1'])
+    expect((await dst.conversations.where('docId').equals('d1').toArray()).some((c) => c.anchorId === null)).toBe(true)
+
+    await dst.delete()
+    dst = new WenduDB(`dst-${n}-merge`)
+    await dst.settings.put({ key: 'ai.key.deepseek', value: 'local-key' })
+    await dst.notes.add({ id: 'legacy', anchorId: 'long-gone', source: 'annotation', text: '旧版孤立批注', createdAt: 1, updatedAt: 1 })
+    await restoreBackup(dst, backup, 'merge')
+    await restoreBackup(dst, backup, 'merge')
+    expect(await dst.documents.count()).toBe(1)
+    expect(await dst.anchors.count()).toBe(1)
+    expect(await dst.notes.count()).toBe(2)
+    expect((await dst.notes.get('legacy'))!.text).toBe('旧版孤立批注')
+    expect((await dst.settings.get('ai.key.deepseek'))?.value).toBe('local-key')
+  })
+
+  it('合并时新增批注或对话指错父记录则拒绝，本机孤立批注还在', async () => {
+    await dst.notes.add({ id: 'legacy', anchorId: 'long-gone', source: 'annotation', text: '旧版孤立批注', createdAt: 1, updatedAt: 1 })
+    const before = await dump(dst)
+    const b = clone(await createBackup(src))
+    b.tables.notes.push({ id: 'extra', anchorId: 'no-such-anchor', source: 'annotation', text: '悬空', createdAt: 9, updatedAt: 9 })
+    await expect(restoreBackup(dst, parseBackup(JSON.stringify(b)), 'merge')).rejects.toThrow(BackupError)
+    expect(await dump(dst)).toEqual(before)
+  })
+})
+
 describe('备份提醒', () => {
   const day = 24 * 60 * 60 * 1000
   const since = 0
