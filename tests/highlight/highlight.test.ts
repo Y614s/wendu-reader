@@ -95,6 +95,7 @@ describe('搜索高亮的 mark 回退', () => {
 })
 
 describe('hitTest', () => {
+  // 位置 7 落在两段内部，重叠时仍应全部返回。交界另测：区间改成左闭右开之后，端点不再同时算进两段。
   it('返回包含该位置的所有锚点', () => {
     const items: PaintItem[] = [
       { anchorId: 'a', start: 0, end: 10, kind: 'highlight' },
@@ -103,5 +104,15 @@ describe('hitTest', () => {
     ]
     expect(hitTest(items, 7).map((i) => i.anchorId)).toEqual(['a', 'b'])
     expect(hitTest(items, 25)).toEqual([])
+  })
+
+  it('相邻区间左闭右开，交界只命中后一段', () => {
+    const items: PaintItem[] = [
+      { anchorId: 'left', start: 0, end: 10, kind: 'highlight' },
+      { anchorId: 'right', start: 10, end: 20, kind: 'highlight' },
+    ]
+    expect(hitTest(items, 9).map((i) => i.anchorId)).toEqual(['left'])
+    expect(hitTest(items, 10).map((i) => i.anchorId)).toEqual(['right'])
+    expect(hitTest(items, 0).map((i) => i.anchorId)).toEqual(['left'])
   })
 })

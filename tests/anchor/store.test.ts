@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { db } from '../../src/db'
 import { addHighlight, addNote, deleteAnchorIfUnused, removeHighlightAndNotes, removeHighlightsForUndo, restoreRemoved, saveAnchor, setHighlightColor } from '../../src/anchor/store'
+import { hitTest, tappedTarget, type PaintItem } from '../../src/highlight'
 
 const doc = { id: 'd', title: 't', source: '', hash: 'h', importedAt: 0, lastReadAt: 0, readingPosition: null }
 
@@ -83,6 +84,44 @@ describe('撤销删除划线', () => {
     expect(await db.anchors.get(a.id)).toEqual(a)
     expect((await db.highlights.toArray()).map((h) => h.color)).toEqual(['red'])
     expect((await db.notes.toArray()).map((n) => n.text)).toEqual(['批注'])
+  })
+
+  it('重叠时只删最短的一处，外层划线和批注还在，撤销后各恢复', async () => {
+    const outer = await saveAnchor(doc, '外层整段原文', 0, 6)
+    const inner = await saveAnchor(doc, '内层', 2, 4)
+    await addHighlight(outer.id, 'yellow')
+    await addHighlight(inner.id, 'blue')
+    await addNote(outer.id, '外层批注', 'annotation')
+    await addNote(inner.id, '内层批注', 'annotation')
+    const items: PaintItem[] = [
+      { anchorId: outer.id, start: 0, end: 6, kind: 'highlight' },
+      { anchorId: inner.id, start: 2, end: 4, kind: 'highlight' },
+    ]
+    const id = tappedTarget(hitTest(items, 3))?.highlightId
+    expect(id).toBe(inner.id)
+    const removed = await removeHighlightsForUndo(id ? [id] : [])
+    expect(await db.highlights.where('anchorId').equals(outer.id).count()).toBe(1)
+    expect((await db.notes.where('anchorId').equals(outer.id).toArray())[0]?.text).toBe('外层批注')
+    expect(await db.notes.where('anchorId').equals(inner.id).count()).toBe(0)
+    await restoreRemoved(removed)
+    expect(await db.highlights.count()).toBe(2)
+    expect(await db.notes.count()).toBe(2)
+  })
+
+  it('改色只改当前选中的锚点，相邻交界也不会带上另一段', async () => {
+    const left = await saveAnchor(doc, '左段', 0, 4)
+    const right = await saveAnchor(doc, '右段', 4, 8)
+    await addHighlight(left.id, 'yellow')
+    await addHighlight(right.id, 'yellow')
+    const items: PaintItem[] = [
+      { anchorId: left.id, start: 0, end: 4, kind: 'highlight' },
+      { anchorId: right.id, start: 4, end: 8, kind: 'highlight' },
+    ]
+    const id = tappedTarget(hitTest(items, 4))?.highlightId
+    expect(id).toBe(right.id)
+    await setHighlightColor(id!, 'red')
+    expect((await db.highlights.where('anchorId').equals(left.id).toArray())[0].color).toBe('yellow')
+    expect((await db.highlights.where('anchorId').equals(right.id).toArray())[0].color).toBe('red')
   })
 
   it('锚点上还有对话时也能撤销', async () => {

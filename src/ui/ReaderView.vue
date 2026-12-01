@@ -18,7 +18,7 @@ import { findMatches, firstMatchFrom, stepMatch, type SearchMatch } from '../rea
 import { renderMermaidBlocks } from '../reader/mermaid'
 import type { TextMap } from '../textmap'
 import { HIGHLIGHT_COLORS, colorName, type HighlightColor } from '../highlight/colors'
-import { hitTest, paint, positionFromPoint, supportsCustomHighlight, type PaintItem } from '../highlight'
+import { hitTest, paint, positionFromPoint, supportsCustomHighlight, tappedTarget, type PaintItem } from '../highlight'
 import {
   addHighlight,
   addNote,
@@ -68,7 +68,7 @@ type Panel =
   | { mode: 'ask'; anchorId: string | null; quote: string | null; focus: { start: number; end: number } }
   | { mode: 'notes'; focusPending: boolean }
 const panel = ref<Panel | null>(null)
-const tapped = ref<{ highlightIds: string[]; anchorId: string; convAnchorId: string | null; convCount: number } | null>(null)
+const tapped = ref<{ anchorId: string; highlightId: string | null; convAnchorId: string | null; convCount: number } | null>(null)
 const editor = ref<{ anchorId: string; quote: string; note: NoteRecord | null } | null>(null)
 const tocOpen = ref(false)
 const exportMenu = ref(false)
@@ -471,16 +471,14 @@ function onContentClick(e: MouseEvent) {
   }
   if ((e.target as Element).closest('a')) return
   const pos = positionFromPoint(map, e.clientX, e.clientY)
-  const hits = pos === null ? [] : hitTest(paintItems(), pos).filter((h) => h.kind === 'highlight' || h.kind === 'ask')
-  if (hits.length) {
-    const asks = hits.filter((h) => h.kind === 'ask').sort((a, b) => a.end - a.start - (b.end - b.start))
-    const convAnchorId = asks[0]?.anchorId ?? null
-    const hl = hits.filter((h) => h.kind === 'highlight').sort((a, b) => a.end - a.start - (b.end - b.start))
+  const target = pos === null ? null : tappedTarget(hitTest(paintItems(), pos))
+  if (target && (target.highlightId || target.convAnchorId)) {
+    const anchorId = target.highlightId ?? target.convAnchorId!
     tapped.value = {
-      highlightIds: hl.map((h) => h.anchorId),
-      anchorId: (hl[0] ?? hits[0]).anchorId,
-      convAnchorId,
-      convCount: convAnchorId ? conversations.value.filter((c) => c.anchorId === convAnchorId).length : 0,
+      anchorId,
+      highlightId: target.highlightId,
+      convAnchorId: target.convAnchorId,
+      convCount: target.convAnchorId ? conversations.value.filter((c) => c.anchorId === target.convAnchorId).length : 0,
     }
     return
   }
@@ -516,8 +514,9 @@ function quoteOfAnchor(anchorId: string): string {
 }
 
 function openEditorForTapped() {
-  if (!tapped.value) return
-  editor.value = { anchorId: tapped.value.anchorId, quote: quoteOfAnchor(tapped.value.anchorId), note: tappedNote.value }
+  const id = tapped.value?.highlightId
+  if (!id) return
+  editor.value = { anchorId: id, quote: quoteOfAnchor(id), note: notes.value.find((n) => n.anchorId === id && n.source !== 'ai') ?? null }
   tapped.value = null
 }
 
@@ -586,19 +585,20 @@ async function onDeleteConversation(conv: ConversationRecord) {
 }
 
 async function recolorTapped(color: HighlightColor) {
-  if (!tapped.value) return
-  for (const id of tapped.value.highlightIds) await setHighlightColor(id, color)
+  const id = tapped.value?.highlightId
+  if (!id) return
+  await setHighlightColor(id, color)
   await setLastColor(color)
   tapped.value = null
   await refreshAnnotations()
 }
 
 async function removeTappedHighlight() {
-  if (!tapped.value) return
-  const ids = tapped.value.highlightIds
+  const id = tapped.value?.highlightId
+  if (!id) return
   // 有批注或「存为笔记」的地方，划线是跟着笔记画出来的：只删划线记录的话，重画后还在
-  const noteCount = notes.value.filter((n) => ids.includes(n.anchorId)).length
-  const removed = await removeHighlightsForUndo(ids)
+  const noteCount = notes.value.filter((n) => n.anchorId === id).length
+  const removed = await removeHighlightsForUndo([id])
   tapped.value = null
   await refreshAnnotations()
   showToast(noteCount ? `已删除划线和 ${noteCount} 条批注` : '已删除划线', 6000, {
@@ -998,7 +998,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="tapped" class="toolbar" :style="{ bottom: toolbarBottom + 'px' }">
-      <span v-if="tapped.highlightIds.length" class="dots">
+      <span v-if="tapped.highlightId" class="dots">
         <button
           v-for="c in HIGHLIGHT_COLORS"
           :key="c"
@@ -1010,10 +1010,10 @@ onBeforeUnmount(() => {
           <span class="color-dot" :class="c" />
         </button>
       </span>
-      <span v-if="tapped.highlightIds.length" class="sep" />
-      <button v-if="tapped.highlightIds.length" @click="openEditorForTapped">{{ tappedNote ? '编辑批注' : '写批注' }}</button>
+      <span v-if="tapped.highlightId" class="sep" />
+      <button v-if="tapped.highlightId" @click="openEditorForTapped">{{ tappedNote ? '编辑批注' : '写批注' }}</button>
       <button v-if="tapped.convAnchorId" @click="openAnchorPanel(tapped.convAnchorId)">查看对话（{{ tapped.convCount }}）</button>
-      <button v-if="tapped.highlightIds.length" @click="removeTappedHighlight">删除划线</button>
+      <button v-if="tapped.highlightId" @click="removeTappedHighlight">删除划线</button>
       <button class="cancel" aria-label="关闭" @click="tapped = null"><Icon name="close" :size="18" /></button>
     </div>
 

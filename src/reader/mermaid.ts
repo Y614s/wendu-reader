@@ -21,6 +21,53 @@ const SEPIA_VARIABLES = {
 
 type Mermaid = (typeof import('mermaid'))['default']
 
+/** 和正文图片同一条规则：http(s) 和协议相对地址会把访问告诉图片服务器 */
+const REMOTE_IMG = /^(https?:)?\/\//i
+
+/**
+ * 渲染前摘掉外链图片。Mermaid 在生成 SVG 时就会 new Image() 并赋值 src，事后净化来不及。
+ * 相对路径和 data: 不动。摘掉的地址交给和正文一样的「点击再加载」占位。
+ */
+export function redactMermaidImages(source: string): { source: string; blocked: string[] } {
+  const blocked: string[] = []
+  const withoutProps = source.replace(/@\{([\s\S]*?)\}/g, (full, body: string) => {
+    let changed = false
+    const cleaned = body.replace(/(^|,)\s*img\s*:\s*(["'])([\s\S]*?)\2/g, (match, _lead: string, _quote: string, url: string) => {
+      const trimmed = url.trim()
+      if (!REMOTE_IMG.test(trimmed)) return match
+      blocked.push(trimmed)
+      changed = true
+      return ''
+    })
+    if (!changed) return full
+    const rest = cleaned.replace(/^\s*,\s*/, '').replace(/\s*,\s*$/, '').replace(/\s*,\s*,\s*/g, ', ').trim()
+    return rest ? `@{ ${rest} }` : ''
+  })
+  const next = withoutProps.replace(/(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi, (match, _prefix: string, _quote: string, url: string) => {
+    const trimmed = url.trim()
+    if (!REMOTE_IMG.test(trimmed)) return match
+    blocked.push(trimmed)
+    return match.replace(/\bsrc\s*=\s*(["'])[^"']*\1/i, 'data-blocked="1"')
+  })
+  return { source: next, blocked }
+}
+
+function showBlockedImages(block: HTMLElement, urls: string[]): void {
+  block.querySelector('.mermaid-images')?.remove()
+  if (urls.length === 0) return
+  const box = block.ownerDocument.createElement('div')
+  box.className = 'mermaid-images'
+  for (const url of urls) {
+    const span = block.ownerDocument.createElement('span')
+    span.className = 'remote-image'
+    span.setAttribute('role', 'button')
+    span.tabIndex = 0
+    span.dataset.src = url
+    box.append(span)
+  }
+  block.append(box)
+}
+
 let loading: Promise<Mermaid> | null = null
 
 function load(): Promise<Mermaid> {
@@ -69,8 +116,9 @@ export async function renderMermaidBlocks(root: Element, theme: ResolvedTheme, c
   for (const block of blocks) {
     if (cancelled()) return true
     const id = `wendu-mermaid-${++counter}`
+    const redacted = redactMermaidImages(block.dataset.mermaid ?? '')
     try {
-      const { svg } = await mermaid.render(id, block.dataset.mermaid ?? '')
+      const { svg } = await mermaid.render(id, redacted.source)
       if (cancelled()) return true
       const diagram = block.ownerDocument.createElement('div')
       diagram.className = 'mermaid-diagram'
@@ -85,6 +133,7 @@ export async function renderMermaidBlocks(root: Element, theme: ResolvedTheme, c
       block.querySelector('.mermaid-source')?.removeAttribute('hidden')
       showError(block)
     }
+    showBlockedImages(block, redacted.blocked)
     block.dataset.renderedTheme = theme
   }
   return true

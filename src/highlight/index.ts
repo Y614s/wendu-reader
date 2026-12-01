@@ -127,6 +127,30 @@ export function positionFromPoint(map: TextMap, x: number, y: number): number | 
   return map.fromDom(node, offset, 'start').pos
 }
 
+/** 和映射层一样左闭右开：pos === end 不属于这一段，相邻两段的交界只算后一段。 */
 export function hitTest(items: PaintItem[], pos: number): PaintItem[] {
-  return items.filter((i) => i.start <= pos && pos <= i.end && i.end > i.start)
+  return items.filter((i) => i.start <= pos && pos < i.end)
+}
+
+export interface TappedTarget {
+  /** 改色、写批注、删除共用这一处。重叠时取最短的划线。没有划线时为空。 */
+  highlightId: string | null
+  /** 最短的一处提问，用来打开对话 */
+  convAnchorId: string | null
+}
+
+function byLength(a: PaintItem, b: PaintItem): number {
+  return a.end - a.start - (b.end - b.start)
+}
+
+/** 点中好几处时，编辑只针对当前选中的一条，不把重叠的全部带上。 */
+export function tappedTarget(hits: PaintItem[]): TappedTarget | null {
+  const relevant = hits.filter((h) => h.kind === 'highlight' || h.kind === 'ask')
+  if (!relevant.length) return null
+  const highlights = relevant.filter((h) => h.kind === 'highlight').sort(byLength)
+  const asks = relevant.filter((h) => h.kind === 'ask').sort(byLength)
+  return {
+    highlightId: highlights[0]?.anchorId ?? null,
+    convAnchorId: asks[0]?.anchorId ?? null,
+  }
 }

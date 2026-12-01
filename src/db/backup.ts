@@ -170,6 +170,78 @@ export function parseBackup(text: string): BackupFile {
   }
 }
 
+// ---------- 引用关系 ----------
+
+/**
+ * 备份内部的引用必须成立。整篇提问的 anchorId 为空，这是合法的。
+ * 锚点还在、只是原文对不上的旧批注也合法：这里只查 id，不查引文能不能定位。
+ */
+export function backupReferenceError(tables: BackupTables): string | null {
+  const docs = new Set(tables.documents.map((d) => d.id))
+  const anchors = new Map(tables.anchors.map((a) => [a.id, a]))
+  for (const a of tables.anchors) {
+    if (!docs.has(a.docId)) return `锚点「${a.id}」指向的文档不在这份备份里。`
+  }
+  for (const h of tables.highlights) {
+    if (!anchors.has(h.anchorId)) return `划线「${h.id}」指向的锚点不在这份备份里。`
+  }
+  for (const n of tables.notes) {
+    if (!anchors.has(n.anchorId)) return `批注「${n.id}」指向的锚点不在这份备份里。`
+  }
+  for (const c of tables.conversations) {
+    if (!docs.has(c.docId)) return `对话「${c.id}」指向的文档不在这份备份里。`
+    if (c.anchorId == null) continue
+    const anchor = anchors.get(c.anchorId)
+    if (!anchor) return `对话「${c.id}」指向的锚点不在这份备份里。`
+    if (anchor.docId !== c.docId) return `对话「${c.id}」和它的原文不在同一篇文档里。`
+  }
+  return null
+}
+
+/**
+ * 合并：同 id 保留本机。只检查即将新增的行，父记录可以在本机，也可以在这份备份里。
+ * 本机上锚点已经丢了的旧批注不参与检查，也不会被删。
+ */
+export async function mergeReferenceError(db: WenduDB, incoming: BackupTables): Promise<string | null> {
+  const [documents, anchors, highlights, notes, conversations] = await Promise.all([
+    db.documents.toArray(),
+    db.anchors.toArray(),
+    db.highlights.toArray(),
+    db.notes.toArray(),
+    db.conversations.toArray(),
+  ])
+  const docs = new Set(documents.map((d) => d.id))
+  for (const d of incoming.documents) docs.add(d.id)
+  const anchorById = new Map(anchors.map((a) => [a.id, a]))
+  const localAnchor = new Set(anchorById.keys())
+  for (const a of incoming.anchors) if (!anchorById.has(a.id)) anchorById.set(a.id, a)
+  const localHl = new Set(highlights.map((h) => h.id))
+  const localNote = new Set(notes.map((n) => n.id))
+  const localConv = new Set(conversations.map((c) => c.id))
+
+  for (const a of incoming.anchors) {
+    if (localAnchor.has(a.id)) continue
+    if (!docs.has(a.docId)) return `锚点「${a.id}」指向的文档不存在，没有合并。`
+  }
+  for (const h of incoming.highlights) {
+    if (localHl.has(h.id)) continue
+    if (!anchorById.has(h.anchorId)) return `划线「${h.id}」指向的锚点不存在，没有合并。`
+  }
+  for (const n of incoming.notes) {
+    if (localNote.has(n.id)) continue
+    if (!anchorById.has(n.anchorId)) return `批注「${n.id}」指向的锚点不存在，没有合并。`
+  }
+  for (const c of incoming.conversations) {
+    if (localConv.has(c.id)) continue
+    if (!docs.has(c.docId)) return `对话「${c.id}」指向的文档不存在，没有合并。`
+    if (c.anchorId == null) continue
+    const anchor = anchorById.get(c.anchorId)
+    if (!anchor) return `对话「${c.id}」指向的锚点不存在，没有合并。`
+    if (anchor.docId !== c.docId) return `对话「${c.id}」和它的原文不在同一篇文档里，没有合并。`
+  }
+  return null
+}
+
 // ---------- 恢复 ----------
 
 export interface RestoreResult {
@@ -180,6 +252,9 @@ export interface RestoreResult {
 
 export async function restoreBackup(db: WenduDB, backup: BackupFile, mode: RestoreMode): Promise<RestoreResult> {
   const t = backup.tables
+  // 先校验再写。引用不成立就抛出，事务还没开始，本机库保持原样。
+  const problem = mode === 'replace' ? backupReferenceError(t) : await mergeReferenceError(db, t)
+  if (problem) throw new BackupError(problem)
   const settings = t.settings.filter((s) => !isLocalOnlySetting(s.key))
   const added = { documents: 0, anchors: 0, highlights: 0, notes: 0, conversations: 0, settings: 0 }
   let skipped = 0

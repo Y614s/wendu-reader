@@ -58,8 +58,13 @@ export async function planMigration(db: WenduDB, doc: DocumentRecord, rawSource:
   return plan
 }
 
-export async function applyMigration(db: WenduDB, doc: DocumentRecord, plan: MigrationPlan): Promise<void> {
+export async function applyMigration(db: WenduDB, doc: Pick<DocumentRecord, 'id' | 'hash'>, plan: MigrationPlan, expectedHash = doc.hash): Promise<void> {
   await db.transaction('rw', [db.documents, db.anchors], async () => {
+    const current = await db.documents.get(doc.id)
+    // 预览之后这篇可能又被更新过。哈希对不上就整笔放弃，不能盖掉新版。
+    if (!current || current.hash !== expectedHash) {
+      throw new Error('文档已经变过，这次更新没有写入。请重新选择新版本。')
+    }
     await db.documents.update(doc.id, { source: plan.source, hash: plan.hash, title: plan.title, readingPosition: plan.readingPosition })
     await db.anchors.bulkPut(plan.moved)
   })
