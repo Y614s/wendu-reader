@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { db, type DocumentRecord } from '../db'
-import { applyMigration, planMigration, type MigrationPlan } from '../anchor/migrate'
+import type { MigrationPlan } from '../anchor/migrate'
+import { createUpdateSession, previewLoadedFile, type PreviewResult } from '../anchor/update'
 import { listDocuments, loadDocStats, type DocStats } from '../db/documents'
 import { parseTags } from '../reader/markdown'
 import { appState, deleteDocument, importSample, importText, openDocument, showToast } from '../app/store'
 import { confirmDialog } from '../app/dialog'
 import { exportOriginal } from '../export/original'
-import { isLikelyMarkdown, isTooLarge } from '../platform/incoming'
+import { isTooLarge } from '../platform/incoming'
 import { continueDoc, percent, sortByRecent } from '../reader/library'
 import Icon from './Icon.vue'
 
@@ -86,58 +87,70 @@ async function remove(d: DocumentRecord) {
 
 // ---------- 更新为新版本（划线迁移） ----------
 
+const session = createUpdateSession()
 const updating = shallowRef<DocumentRecord | null>(null)
 const updateText = ref('')
 const updatePlan = shallowRef<MigrationPlan | null>(null)
 const updateInput = ref<HTMLInputElement | null>(null)
 
+function syncUpdate() {
+  updating.value = session.doc
+  updatePlan.value = session.plan
+}
+
 function startUpdate(d: DocumentRecord) {
-  updating.value = d
+  session.begin(d)
   updateText.value = ''
-  updatePlan.value = null
+  syncUpdate()
 }
 
 function cancelUpdate() {
-  updating.value = null
+  session.cancel()
   updateText.value = ''
-  updatePlan.value = null
+  syncUpdate()
 }
 
-/** 只计算不写库，给出「能找回几处」 */
-async function previewUpdate(text: string, name: string) {
-  const d = updating.value
-  if (!d) return
-  if (isTooLarge(text.length)) {
-    showToast('文档太大了，单篇不能超过 5 MB', 4000)
-    return
-  }
-  if (!isLikelyMarkdown(name, text)) {
-    showToast('这看起来不是 Markdown，没有更新', 4000)
-    return
-  }
-  const plan = await planMigration(db, d, text)
-  if (plan.unchanged) {
-    showToast('新内容和现在的一样，不用更新')
-    return
-  }
-  updatePlan.value = plan
+function showPreviewResult(result: PreviewResult) {
+  if (result === 'too-large') showToast('文档太大了，单篇不能超过 5 MB', 4000)
+  else if (result === 'not-markdown') showToast('这看起来不是 Markdown，没有更新', 4000)
+  else if (result === 'unchanged') showToast('新内容和现在的一样，不用更新')
+}
+
+/** 只计算不写库。ticket 是点「检查」或选文件时记下的那一次操作。 */
+async function previewUpdate(text: string, name: string, ticket: NonNullable<ReturnType<typeof session.capture>>) {
+  const result = await session.preview(db, text, name, ticket)
+  if (result === 'stale') return
+  syncUpdate()
+  showPreviewResult(result)
+}
+
+async function onPasteCheck() {
+  const ticket = session.capture()
+  if (!ticket) return
+  await previewUpdate(updateText.value, 'pasted.md', ticket)
 }
 
 async function onUpdateFile(e: Event) {
+  const ticket = session.capture()
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || !ticket) return
   if (isTooLarge(file.size)) showToast(`「${file.name}」太大了，单篇不能超过 5 MB`, 4000)
-  else await previewUpdate(await file.text(), file.name)
+  else {
+    const result = await previewLoadedFile(session, db, ticket, async () => ({ text: await file.text(), name: file.name }))
+    if (result === 'stale') return
+    syncUpdate()
+    showPreviewResult(result)
+  }
 }
 
 async function confirmUpdate() {
-  const d = updating.value
-  const plan = updatePlan.value
+  const d = session.doc
+  const plan = session.plan
   if (!d || !plan) return
   try {
-    await applyMigration(db, d, plan)
+    if ((await session.confirm(db)) === 'stale') return
   } catch (e) {
     showToast(`更新失败，原有数据没有改动：${String(e)}`, 5000)
     return
@@ -216,7 +229,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeMenu))
         <input ref="updateInput" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden @change="onUpdateFile" />
         <div class="paste-row between">
           <span class="hint">或者粘贴新内容：</span>
-          <button :disabled="!updateText.trim()" @click="previewUpdate(updateText, 'pasted.md')">检查</button>
+          <button :disabled="!updateText.trim()" @click="onPasteCheck">检查</button>
         </div>
         <textarea v-model="updateText" rows="5" placeholder="把新版本的 Markdown 粘贴到这里" />
       </template>
