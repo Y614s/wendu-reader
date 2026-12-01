@@ -90,7 +90,7 @@ describe('Mermaid 外图', () => {
 
       loadRemoteImage(buttons[0])
       expect(watch.remote()).toEqual(['https://images.example.test/a.png'])
-      expect(root.querySelector('.remote-image')?.dataset.src).toBe('https://images.example.test/b.png')
+      expect((root.querySelector('.remote-image') as HTMLElement | null)?.dataset.src).toBe('https://images.example.test/b.png')
     } finally {
       watch.restore()
       vi.restoreAllMocks()
